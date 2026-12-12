@@ -270,7 +270,7 @@ AUTO_REJECT_CORE_SCORE_MAX=15
 AUTO_REJECT_MIN_AI_CONFIDENCE=80
 INTERVIEW_TIMEOUT_MINUTES=30
 REAPPLICATION_COOLDOWN_MINUTES=60
-MAINTENANCE_INTERVAL_SECONDS=60
+MAINTENANCE_INTERVAL_SECONDS=15
 ```
 
 Автоматический отказ возможен при `ai_confidence >= 80` и одном из условий:
@@ -406,7 +406,7 @@ pytest -q
    попытками). После исчерпания попыток запись помечается `failed` и
    сохраняется для диагностики. Повторно отправлять её вручную кандидату
    **не нужно**. В логи не записываются тексты сообщений или токены.
-   Бот использует `MAINTENANCE_INTERVAL_SECONDS` (обычно 60 секунд) для
+   Бот использует `MAINTENANCE_INTERVAL_SECONDS` (по умолчанию 15 секунд) для
    опроса очереди.
 5. Ограничение частоты сообщений защищает модераторов от спама. Команды
    `/start` и `/status` не превращаются в обращения. Текст ограничен

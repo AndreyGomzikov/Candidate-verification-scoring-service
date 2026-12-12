@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import select, update
 from telegram.error import TelegramError
 
+from app import texts
 from app.db import Database
 from app.handlers import GatekeeperHandlers
 from app.models import CandidateStatus, JoinRequestEvent
@@ -71,9 +72,10 @@ def test_join_event_is_committed_before_first_send_and_records_telegram_message_
     with_db(tmp_path, scenario)
 
 
-def test_captcha_send_is_not_recorded_as_first_question_and_pass_records_real_message_id(tmp_path):
+@pytest.mark.parametrize("retry_first", [False, True])
+def test_captcha_send_is_not_recorded_as_first_question_and_edit_records_real_message_id(tmp_path, retry_first):
     async def scenario(db):
-        bot = NS(send_message=AsyncMock(side_effect=[NS(message_id=123), NS(message_id=456)]))
+        bot = NS(send_message=AsyncMock(return_value=NS(message_id=123)))
         captcha_settings = replace(settings(), captcha_enabled=True)
         handler = GatekeeperHandlers(settings=captcha_settings, db=db, scorer=NoopScorer())
         update = make_update(5101)
@@ -87,9 +89,23 @@ def test_captcha_send_is_not_recorded_as_first_question_and_pass_records_real_me
         assert candidate.captcha_token
         assert bot.send_message.await_count == 1
 
+        if retry_first:
+            wrong = (candidate.captcha_correct_index + 1) % 4
+            retry_query = NS(
+                data=f"captcha:{candidate.id}:{candidate.captcha_token}:{wrong}",
+                from_user=NS(id=candidate.user_id), message=NS(message_id=123),
+                answer=AsyncMock(), edit_message_text=AsyncMock(),
+            )
+            await handler.on_captcha(NS(callback_query=retry_query), NS(bot=bot))
+            candidate = await db.get_candidate(candidate.id)
+            assert candidate.stage == 0 and candidate.captcha_attempts == 1
+            assert candidate.captcha_pending_action is None
+            assert (await get_event(db, 5101)).status == "captcha_sent"
+
         query = NS(
             data=f"captcha:{candidate.id}:{candidate.captcha_token}:{candidate.captcha_correct_index}",
             from_user=NS(id=candidate.user_id),
+            message=NS(message_id=123),
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
         )
@@ -97,11 +113,24 @@ def test_captcha_send_is_not_recorded_as_first_question_and_pass_records_real_me
 
         event = await get_event(db, 5101)
         assert event.status == "first_question_sent"
-        assert event.first_message_id == 456
+        assert event.first_message_id == 123
+        query.edit_message_text.assert_awaited_once_with(
+            f"{texts.CAPTCHA_PASSED}\n\n{texts.INTRO}\n\n{texts.QUESTION_LOCATION}", reply_markup=None)
         candidate = await db.get_candidate(candidate.id)
         assert candidate.stage == 1
         assert candidate.captcha_pending_action is None
-        assert bot.send_message.await_count == 2
+        assert bot.send_message.await_count == 1
+        # Replay of a valid callback cannot deliver another question.
+        await handler.on_captcha(NS(callback_query=query), NS(bot=bot))
+        assert query.edit_message_text.await_count == 1
+        assert bot.send_message.await_count == 1
+        reply = AsyncMock()
+        await handler._handle_private_interview_answer(NS(
+            effective_chat=NS(id=candidate.user_chat_id),
+            effective_message=NS(text="Тбилиси", reply_text=reply),
+        ), candidate)
+        reply.assert_awaited_once_with(texts.QUESTION_BUSINESS)
+        assert (await db.get_candidate(candidate.id)).stage == 2
     with_db(tmp_path, scenario)
 
 
@@ -128,7 +157,7 @@ def test_captcha_passed_but_forbidden_first_question_persists_error_type(tmp_pat
             data=f"captcha:{candidate.id}:{candidate.captcha_token}:{candidate.captcha_correct_index}",
             from_user=NS(id=candidate.user_id),
             answer=AsyncMock(),
-            edit_message_text=AsyncMock(),
+            edit_message_text=AsyncMock(side_effect=TelegramError("edit unavailable")),
         )
         await handler.on_captcha(NS(callback_query=query), NS(bot=bot))
 
@@ -137,6 +166,7 @@ def test_captcha_passed_but_forbidden_first_question_persists_error_type(tmp_pat
         assert candidate.status == CandidateStatus.PENDING_ADMIN.value
         assert candidate.stage == 1
         assert "Forbidden" in candidate.decision_reason
+        assert "bot can't initiate conversation with a user" in candidate.decision_reason
         assert event.status == "first_question_failed"
         assert event.error_type == "Forbidden"
         assert event.first_message_id is None

@@ -72,6 +72,7 @@ def _candidate(**kw) -> Candidate:
 def _query(user_id=111, data="captcha:5:aaaaaaaa:1"):
     return SimpleNamespace(
         data=data, from_user=SimpleNamespace(id=user_id),
+        message=SimpleNamespace(message_id=123),
         answer=AsyncMock(), edit_message_text=AsyncMock(),
     )
 
@@ -84,7 +85,9 @@ def _ctx(bot):
     return SimpleNamespace(bot=bot)
 
 
-def test_pass_sends_first_question():
+def test_pass_edits_captcha_into_first_question_without_new_send():
+    from telegram.error import TelegramError
+
     async def scenario():
         cand = _candidate(stage=1)
         db = SimpleNamespace(
@@ -92,14 +95,17 @@ def test_pass_sends_first_question():
             answer_captcha=AsyncMock(return_value=("passed", cand)),
             confirm_captcha_delivery=AsyncMock(return_value=True),
         )
-        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=456)))
+        bot = SimpleNamespace(send_message=AsyncMock(
+            side_effect=TelegramError("bot can't initiate conversation with a user")))
         query = _query()
         await _handlers(db).on_captcha(SimpleNamespace(callback_query=query), _ctx(bot))
-        bot.send_message.assert_awaited_once()
-        assert texts.QUESTION_LOCATION in bot.send_message.await_args.args[1]
-        query.edit_message_text.assert_awaited_once()
+        bot.send_message.assert_not_awaited()
+        query.edit_message_text.assert_awaited_once_with(
+            f"{texts.CAPTCHA_PASSED}\n\n{texts.INTRO}\n\n{texts.QUESTION_LOCATION}",
+            reply_markup=None,
+        )
         db.confirm_captcha_delivery.assert_awaited_once_with(
-            cand.id, "first_question", first_message_id=456,
+            cand.id, "first_question", first_message_id=123,
         )
     asyncio.run(scenario())
 
@@ -193,7 +199,9 @@ def test_first_question_delivery_failure_uses_durable_notice():
         bot = SimpleNamespace(send_message=AsyncMock(side_effect=TelegramError("offline")))
         h = _handlers(db)
         h._send_admin_card = AsyncMock()
-        await h.on_captcha(SimpleNamespace(callback_query=_query()), _ctx(bot))
+        query = _query()
+        query.edit_message_text.side_effect = TelegramError("edit unavailable")
+        await h.on_captcha(SimpleNamespace(callback_query=query), _ctx(bot))
         assert db.finish_captcha_action.await_args.args == (cand.id, "first_question")
         assert db.finish_captcha_action.await_args.kwargs["error_type"] == "TelegramError"
         db.mark_captcha_notice_sent.assert_awaited_once_with(cand.id)
@@ -262,5 +270,75 @@ def test_expired_correct_callback_never_sends_question():
         bot = SimpleNamespace(decline_chat_join_request=AsyncMock(return_value=True), send_message=AsyncMock())
         await _handlers(db).on_captcha(SimpleNamespace(callback_query=_query()), _ctx(bot))
         assert db.finish_captcha_action.await_args.args == (cand.id, "decline_timeout")
+        bot.send_message.assert_not_awaited()
+    asyncio.run(scenario())
+
+
+def test_first_question_falls_back_to_send_if_edit_fails():
+    from telegram.error import TelegramError
+
+    async def scenario():
+        cand = _candidate(stage=1, captcha_pending_action="first_question")
+        db = SimpleNamespace(get_candidate=AsyncMock(return_value=cand),
+            answer_captcha=AsyncMock(return_value=("passed", cand)),
+            confirm_captcha_delivery=AsyncMock(return_value=True),
+            finish_captcha_action=AsyncMock())
+        query = _query()
+        query.edit_message_text.side_effect = TelegramError("edit unavailable")
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=456)))
+        await _handlers(db).on_captcha(SimpleNamespace(callback_query=query), _ctx(bot))
+        bot.send_message.assert_awaited_once_with(cand.user_chat_id,
+            f"{texts.CAPTCHA_PASSED}\n\n{texts.INTRO}\n\n{texts.QUESTION_LOCATION}")
+        db.confirm_captcha_delivery.assert_awaited_once_with(cand.id, "first_question", first_message_id=456)
+        db.finish_captcha_action.assert_not_awaited()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("notification_fails", [False, True])
+def test_captcha_timeout_notifies_before_decline_even_if_dm_fails(notification_fails):
+    from telegram.error import TelegramError
+
+    async def scenario():
+        calls = []
+        cand = _candidate(captcha_pending_action="decline_timeout")
+        async def send(chat_id, text):
+            calls.append("notify")
+            assert chat_id == cand.user_chat_id
+            assert text == texts.CAPTCHA_TIMEOUT_NOTICE
+            assert "заявка закрыта" not in text
+            if notification_fails:
+                raise TelegramError("DM unavailable")
+        async def decline(**kwargs):
+            calls.append("decline")
+            return True
+        db = SimpleNamespace(finish_captcha_action=AsyncMock(return_value=cand))
+        bot = SimpleNamespace(send_message=AsyncMock(side_effect=send),
+                              decline_chat_join_request=AsyncMock(side_effect=decline))
+        assert await _handlers(db)._complete_captcha_decline(bot, cand, "decline_timeout")
+        assert calls == ["notify", "decline"]
+        assert db.finish_captcha_action.await_args.kwargs["expired"] is True
+    asyncio.run(scenario())
+
+
+def test_final_wrong_answer_edits_notice_before_declining():
+    async def scenario():
+        calls = []
+        cand = _candidate(captcha_attempts=2, captcha_pending_action="decline_failed")
+        async def edit(text, reply_markup=None):
+            calls.append("edit")
+            assert text == texts.CAPTCHA_FAILED_NOTICE
+            assert reply_markup is None
+        async def decline(**kwargs):
+            calls.append("decline")
+            return True
+        db = SimpleNamespace(get_candidate=AsyncMock(return_value=cand),
+            answer_captcha=AsyncMock(return_value=("failed", cand)),
+            finish_captcha_action=AsyncMock(return_value=cand))
+        query = _query()
+        query.edit_message_text.side_effect = edit
+        bot = SimpleNamespace(send_message=AsyncMock(),
+                              decline_chat_join_request=AsyncMock(side_effect=decline))
+        await _handlers(db).on_captcha(SimpleNamespace(callback_query=query), _ctx(bot))
+        assert calls == ["edit", "decline"]
         bot.send_message.assert_not_awaited()
     asyncio.run(scenario())

@@ -1364,26 +1364,35 @@ class GatekeeperHandlers:
 
     async def _captcha_passed(self, bot: Bot, query, candidate: Candidate) -> None:
         await self._safe_answer(query)
-        await self._safe_edit(query, texts.CAPTCHA_PASSED)
-        try:
-            sent = await bot.send_message(
-                candidate.user_chat_id, f"{texts.INTRO}\n\n{texts.QUESTION_LOCATION}"
-            )
-        except TelegramError as exc:
-            logger.exception("Failed to send first question after captcha candidate=%s", candidate.id)
-            await self._captcha_manual_review(bot, candidate, "first_question",
-                f"Капча пройдена, но доставка первого вопроса не подтверждена: {type(exc).__name__}",
-                error_type=type(exc).__name__)
+        text = f"{texts.CAPTCHA_PASSED}\n\n{texts.INTRO}\n\n{texts.QUESTION_LOCATION}"
+        # A join-request DM is temporary. Telegram may refuse a new sendMessage
+        # even though editing the existing captcha is still possible. Remove
+        # the obsolete inline keyboard and turn that message into question 1.
+        if await self._safe_edit(query, text, reply_markup=None):
+            message_id = getattr(getattr(query, "message", None), "message_id", None)
+            delivery = "edit"
         else:
-            confirmed = await self.db.confirm_captcha_delivery(
-                candidate.id, "first_question",
-                first_message_id=getattr(sent, "message_id", None),
+            try:
+                sent = await bot.send_message(candidate.user_chat_id, text)
+            except TelegramError as exc:
+                logger.exception("Failed to send first question after captcha candidate=%s", candidate.id)
+                await self._captcha_manual_review(bot, candidate, "first_question",
+                    f"Капча пройдена, но доставка первого вопроса не подтверждена: {type(exc).__name__}: {exc}",
+                    error_type=type(exc).__name__)
+                return
+            message_id = getattr(sent, "message_id", None)
+            delivery = "send"
+        confirmed = await self.db.confirm_captcha_delivery(
+            candidate.id, "first_question", first_message_id=message_id,
+        )
+        if confirmed:
+            logger.info("captcha_first_question_delivered candidate=%s method=%s message_id=%s",
+                        candidate.id, delivery, message_id)
+        else:
+            logger.error(
+                "First question was delivered but CAPTCHA delivery state was not acknowledged candidate=%s",
+                candidate.id,
             )
-            if not confirmed:
-                logger.error(
-                    "First question was sent but CAPTCHA delivery state was not acknowledged candidate=%s",
-                    candidate.id,
-                )
 
     async def _captcha_retry(self, bot: Bot, query, candidate: Candidate) -> None:
         await self._safe_answer(query, texts.CAPTCHA_WRONG)
@@ -1395,8 +1404,10 @@ class GatekeeperHandlers:
                 max_attempts=self.settings.captcha_max_attempts, action="retry_delivery",
             )
             if claimed is not None:
+                await self._safe_edit(query, texts.CAPTCHA_TIMEOUT_NOTICE)
                 closed = await self._complete_captcha_decline(bot, claimed, "decline_timeout", notify=False)
-                await self._safe_edit(query, texts.CAPTCHA_TIMEOUT if closed else texts.PENDING_ADMIN)
+                if not closed:
+                    await self._safe_edit(query, texts.TECHNICAL_REVIEW)
             return
         text, markup = issued
         if not await self._safe_edit(query, text, reply_markup=markup):
@@ -1412,17 +1423,26 @@ class GatekeeperHandlers:
 
     async def _captcha_failed(self, bot: Bot, query, candidate: Candidate, *, expired=False) -> None:
         await self._safe_answer(query)
+        notice = texts.CAPTCHA_TIMEOUT_NOTICE if expired else texts.CAPTCHA_FAILED_NOTICE
+        # Inform before declining: closing the join request can revoke DM access.
+        # The notice describes the check, not an unconfirmed Telegram decision.
+        await self._safe_edit(query, notice)
         closed = await self._complete_captcha_decline(
             bot, candidate, "decline_timeout" if expired else "decline_failed", notify=False,
         )
-        await self._safe_edit(query, (texts.CAPTCHA_TIMEOUT if expired else texts.CAPTCHA_FAILED)
-                              if closed else texts.PENDING_ADMIN)
+        if not closed:
+            await self._safe_edit(query, texts.TECHNICAL_REVIEW)
 
     async def _complete_captcha_decline(self, bot: Bot, candidate: Candidate, action: str,
                                          *, notify=True) -> bool:
         """Call Telegram only for a freshly claimed intent under the applicant lock."""
         reason = ("Капча не пройдена до истечения таймаута" if action == "decline_timeout"
                   else "Капча не пройдена: исчерпаны попытки")
+        if notify:
+            notice = (texts.CAPTCHA_TIMEOUT_NOTICE if action == "decline_timeout"
+                      else texts.CAPTCHA_FAILED_NOTICE)
+            # Best effort only: a DM failure must not block the claimed decline.
+            await self._send_candidate_message(bot, candidate, notice)
         try:
             accepted = await bot.decline_chat_join_request(
                 chat_id=candidate.target_chat_id, user_id=candidate.user_id
@@ -1441,8 +1461,6 @@ class GatekeeperHandlers:
                 error_type=type(exc).__name__)
             return False
         updated = await self.db.finish_captcha_action(candidate.id, action, expired=True, reason=reason)
-        if updated is not None and notify:
-            await self._send_candidate_message(bot, updated, texts.CAPTCHA_TIMEOUT)
         return updated is not None
 
     async def _captcha_manual_review(self, bot: Bot, candidate: Candidate, action: str | None,
