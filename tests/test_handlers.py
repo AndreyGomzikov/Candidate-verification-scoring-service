@@ -4,7 +4,9 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from telegram.error import TelegramError
+import httpx
+import pytest
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 
 from app import texts
 from app.config import Settings
@@ -284,3 +286,137 @@ def test_approval_notifies_candidate_with_exact_link():
         for call in bot.send_message.await_args_list
     )
     db.transition_status_if.assert_awaited_once()
+
+
+# Moderation card delivery: replay only a request known not to have been sent.
+# Build the same exception chain as python-telegram-bot's HTTPXRequest.
+def _wrapped_network_error(outer, inner):
+    outer.__cause__ = inner
+    return outer
+
+
+def _connect_error():
+    return _wrapped_network_error(NetworkError("httpx.ConnectError:"), httpx.ConnectError("TLS failed"))
+
+
+def _card_delivery(monkeypatch, outcomes):
+    handler = GatekeeperHandlers(settings=settings(), db=object(), scorer=NoopScorer())
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=outcomes))
+    sleep = AsyncMock()
+    monkeypatch.setattr("app.handlers.asyncio.sleep", sleep)
+    return handler, bot, sleep
+
+
+@pytest.mark.parametrize("error", [
+    _connect_error(),
+    _wrapped_network_error(TimedOut(), httpx.ConnectTimeout("connect timed out")),
+    _wrapped_network_error(TimedOut(), httpx.PoolTimeout("no connection available")),
+])
+def test_admin_card_retries_pre_send_error_with_full_payload(monkeypatch, caplog, error):
+    h, bot, sleep = _card_delivery(monkeypatch, [error, SimpleNamespace(message_id=7)])
+    with caplog.at_level("INFO", logger="app.handlers"):
+        asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    first, second = bot.send_message.await_args_list
+    assert first.kwargs == second.kwargs
+    assert first.kwargs["parse_mode"] == "HTML"
+    assert "Батуми" in first.kwargs["text"]
+    assert first.kwargs["reply_markup"] is not None
+    sleep.assert_awaited_once_with(1.0)
+    assert "admin_card_delivered candidate=1 kind=full attempt=2" in caplog.text
+
+
+def test_admin_card_retries_twice_then_delivers_full(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [_connect_error(), _connect_error(), None])
+    asyncio.run(h._send_admin_card(bot, candidate(), score=score(), with_buttons=False))
+    assert bot.send_message.await_count == 3
+    assert all(c.kwargs == bot.send_message.await_args_list[0].kwargs
+               for c in bot.send_message.await_args_list)
+    assert bot.send_message.await_args.kwargs["reply_markup"] is None
+    assert [c.args for c in sleep.await_args_list] == [(1.0,), (2.0,)]
+
+
+def test_admin_card_fallback_only_after_three_safe_connection_failures(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [_connect_error() for _ in range(3)] + [None])
+    asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    calls = bot.send_message.await_args_list
+    assert len(calls) == 4
+    assert all(c.kwargs["parse_mode"] == "HTML" for c in calls[:3])
+    assert "parse_mode" not in calls[3].kwargs
+    assert "Подробная карточка не отправилась" in calls[3].kwargs["text"]
+    assert calls[3].kwargs["reply_markup"] is calls[0].kwargs["reply_markup"]
+    assert [c.args for c in sleep.await_args_list] == [(1.0,), (2.0,)]
+
+
+def test_admin_card_format_rejection_uses_plain_text_without_repeating_html(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [BadRequest("Can't parse entities"), None])
+    asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert bot.send_message.await_count == 2
+    assert "parse_mode" not in bot.send_message.await_args.kwargs
+    sleep.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [
+    TimedOut(),
+    _wrapped_network_error(TimedOut(), httpx.ReadTimeout("response lost")),
+    _wrapped_network_error(TimedOut(), httpx.WriteTimeout("partial send")),
+    _wrapped_network_error(NetworkError("reset"), httpx.ReadError("connection reset")),
+    NetworkError("httpx.ConnectError: no reliable cause"),
+    Forbidden("bot was kicked"),
+    BadRequest("Chat not found"),
+    TelegramError("unknown"),
+])
+def test_admin_card_uncertain_or_permanent_failure_never_resends_or_falls_back(monkeypatch, error):
+    h, bot, sleep = _card_delivery(monkeypatch, [error])
+    with pytest.raises(type(error)) as raised:
+        asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert raised.value is error
+    assert bot.send_message.await_count == 1
+    sleep.assert_not_awaited()
+
+
+def test_admin_card_retry_after_waits_before_repeating_same_payload(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [RetryAfter(3), None])
+    asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert bot.send_message.await_count == 2
+    assert bot.send_message.await_args_list[0].kwargs == bot.send_message.await_args_list[1].kwargs
+    sleep.assert_awaited_once_with(3.0)
+
+
+def test_admin_card_long_retry_after_never_bypasses_rate_limit(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [RetryAfter(60)])
+    with pytest.raises(RetryAfter):
+        asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert bot.send_message.await_count == 1
+    sleep.assert_not_awaited()
+
+
+def test_admin_card_exhausted_retry_after_does_not_send_fallback(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [RetryAfter(2), RetryAfter(3), RetryAfter(4)])
+    with pytest.raises(RetryAfter):
+        asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert bot.send_message.await_count == 3
+    assert [c.args for c in sleep.await_args_list] == [(2.0,), (3.0,)]
+
+
+def test_admin_card_safe_retry_then_uncertain_error_does_not_send_fallback(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [_connect_error(), TimedOut()])
+    with pytest.raises(TimedOut):
+        asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert bot.send_message.await_count == 2
+    sleep.assert_awaited_once_with(1.0)
+
+
+def test_admin_card_plain_text_fallback_also_retries_safe_connect_error(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [BadRequest("Message is too long"), _connect_error(), None])
+    asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert bot.send_message.await_count == 3
+    assert bot.send_message.await_args_list[1].kwargs == bot.send_message.await_args_list[2].kwargs
+    sleep.assert_awaited_once_with(1.0)
+
+
+def test_admin_card_plain_text_fallback_uncertain_result_is_not_repeated(monkeypatch):
+    h, bot, sleep = _card_delivery(monkeypatch, [BadRequest("Can't parse entities"), TimedOut()])
+    with pytest.raises(TimedOut):
+        asyncio.run(h._send_admin_card(bot, candidate(), score=score()))
+    assert bot.send_message.await_count == 2
+    sleep.assert_not_awaited()

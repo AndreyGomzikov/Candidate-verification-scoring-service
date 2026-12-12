@@ -60,7 +60,7 @@ docker compose exec -T postgres psql -U gatekeeper -d gatekeeper -c \
   "SELECT update_id, user_id, candidate_id, status, first_message_id, error_type, alert_required, admin_alerted_at FROM join_request_events ORDER BY id DESC LIMIT 15;"
 ```
 
-**4. Приёмочный тест Telegram:** После готовности тестовой группы, с отдельного тестового аккаунта подать *новую* заявку. Проверить, что логи содержат `join_request_received`, `join_candidate_created`, `join_first_question_sent`, а `first_message_id` записан в БД. Проверить `/status` в личном чате администратора. Никаких действий с заявками действующих кандидатов для теста не требуется.
+**4. Приёмочный тест Telegram:** После готовности тестовой группы, с отдельного тестового аккаунта подать *новую* заявку. Проверить, что логи содержат `join_request_received`, `join_candidate_created` и `captcha_first_question_delivered` (при включённой капче: `method=edit` либо `method=send`) или `join_first_question_sent` (без капчи), а `first_message_id` записан в БД. Проверить `/status` в личном чате администратора. Никаких действий с заявками действующих кандидатов для теста не требуется.
 
 **5. Проверка аварийного сценария на тестовой БД:** Убедиться, что заявка с неподтверждённой отправкой переходит в `pending_admin`, что карточка приходит в канал модерации и что повторная попытка отправки карточки при временном сбое восстанавливается. Не имитировать ошибки на продуктивном Telegram.
 
@@ -72,7 +72,35 @@ docker compose exec -T postgres psql -U gatekeeper -d gatekeeper -c \
 cd /var/sftp/AI-Gatekeeper/current
 
 docker compose logs --since=2h gatekeeper 2>&1 | \
-  grep -Ei 'join_request_received|join_candidate_created|join_first_question_sent|Join request processing interrupted|Failed to start interview|join_admin_alert_sent|Failed to alert admin'
+  grep -Ei 'join_request_received|join_candidate_created|join_first_question_sent|captcha_first_question_delivered|Failed to send first question after captcha|Join request processing interrupted|Failed to start interview|join_admin_alert_sent|Failed to alert admin'
 ```
 
 Для случая без ответа кандидата сначала сопоставить `first_message_id` в `join_request_events`. Если он есть, Telegram принял сообщение, но это не означает, что пользователь его прочитал. Если `status=delivery_unconfirmed` или `first_question_failed`, необходимо ручное рассмотрение.
+
+## 12.12.2026 — устойчивость отправки карточки модератору
+
+После тестирования перехода CAPTCHA → анкета зарегистрирован `NetworkError: httpx.ConnectError` в `_send_admin_card()` при установлении TLS-соединения. Раньше любое исключение Telegram немедленно приводило к отправке сокращённой карточки. Теперь:
+
+- Полная HTML-карточка отправляется до трёх раз (первая попытка + две повторные, задержки 1 и 2 секунды), только если цепочка `__cause__` подтверждает `httpx.ConnectError`, `ConnectTimeout` или `PoolTimeout`. Повтор сохраняет текст, чат и кнопки.
+- `RetryAfter`: повторяется та же карточка после указанной Telegram задержки, если она не превышает 10 секунд; всего не более трёх попыток. При большей задержке или исчерпании попыток исключение передаётся вызывающему коду, без отправки сокращённой карточки в обход ограничения. Это ограничение времени ожидания внутри одной операции, не новая глобальная очередь rate-limit.
+- Сокращённая карточка допускается после исчерпания подтверждённых ошибок установления соединения либо при явной ошибке текста/HTML (`BadRequest`). Её отправка использует те же правила ограниченных повторов.
+- При неопределённом результате доставки (например, `ReadTimeout`, `WriteTimeout` или `NetworkError` без надёжной причины), `Forbidden` и прочих ошибках повтор и fallback в рамках данного вызова не выполняются. Исключение сохраняется в логах. `BadRequest` является подклассом `NetworkError` в PTB, поэтому проверяется отдельно.
+- Это локальные повторы, не гарантия доставки exactly-once. Существующие фоновые механизмы восстановления отдельных технических уведомлений по-прежнему работают по принципу at-least-once и могут дать дубль. Если обычная карточка после скоринга так и не подтверждена, ответы/баллы остаются в БД, модератор может проверить кандидата через `/status`; новый персистентный outbox для обычных карточек не добавлен.
+- Сетевые сбои самого VPS/Telegram и обработка `get_updates()`/callback не изменяются. Капча, `/start`, настройки окружения и схема БД не изменены.
+
+Диагностика (`kind=full` — подробная карточка, `kind=fallback` — краткая):
+
+```bash
+docker logs --since 1h solidus-captcha-fix-test-gatekeeper-1 2>&1 | \
+  grep -Ei 'admin_card_retry|admin_card_delivered|admin_card_fallback|admin_card_rate_limit|Failed to send full admin card|captcha_first_question_delivered'
+```
+
+Проверка с установленным настоящим python-telegram-bot (Docker Compose использует существующий тестовый образ, не запускает polling и не требует подключения к Telegram):
+
+```bash
+docker compose -p solidus-captcha-fix-test --env-file .env run --rm --no-deps \
+  -v "$PWD/tests:/app/tests:ro" --entrypoint python gatekeeper \
+  -m pytest -q /app/tests/test_handlers.py -k admin_card
+```
+
+Проверки имитируют реальные цепочки исключений HTTPX/PTB, проверяют число вызовов, сохранение полной карточки, ограничение повторов и отсутствие немедленного дублирования при неопределённом результате. Затем вручную пройти анкету на тестовом канале и подтвердить `admin_card_delivered ... kind=full`. Не обрывать сетевое соединение рабочего бота для имитации сбоя.

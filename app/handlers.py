@@ -13,9 +13,10 @@ from io import BytesIO
 from weakref import WeakValueDictionary
 from datetime import datetime, timedelta, timezone
 
+import httpx
 from telegram import Bot, InputFile, Update
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import ContextTypes
 
 from . import texts
@@ -39,6 +40,42 @@ logger = logging.getLogger(__name__)
 _TELEGRAM_TEXT_LIMIT = 4096
 _CAPTCHA_CALLBACK = re.compile(r"captcha:(\d+):([0-9a-f]{8}):(\d)")
 _ADMIN_CARD_SAFE_LIMIT = 3900
+_ADMIN_CARD_MAX_ATTEMPTS = 3
+# Do not hold the per-candidate request lock for a long Telegram flood wait.
+_ADMIN_CARD_MAX_RETRY_AFTER_SECONDS = 10.0
+
+
+def _admin_card_connect_failure(exc: TelegramError) -> bool:
+    """Only a proven pre-send connection failure is safe to repeat.
+
+    PTB wraps httpx.ConnectError in NetworkError and ConnectTimeout in TimedOut.
+    Read/write timeouts, resets after sending, and generic NetworkError do not
+    establish that Telegram did not accept the message. Do not retry those.
+    """
+    if not isinstance(exc, NetworkError) or isinstance(exc, BadRequest):
+        return False
+    cause = exc.__cause__
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            return True
+        # Never interpret a read/write failure as a pre-send failure.
+        if isinstance(cause, httpx.HTTPError):
+            return False
+        cause = cause.__cause__
+    return False
+
+
+def _admin_card_format_failure(exc: TelegramError) -> bool:
+    if not isinstance(exc, BadRequest):
+        return False
+    message = str(exc).casefold()
+    return any(part in message for part in (
+        "can't parse entities", "cannot parse entities", "message is too long",
+        "message_too_long", "message text is empty", "message_text_is_empty",
+        "can't find end of the entity", "unsupported start tag",
+    ))
 
 
 def _join_request_missing(exc: TelegramError) -> bool:
@@ -1708,6 +1745,44 @@ class GatekeeperHandlers:
             minimal.append(_escape_clip(status_note, 180))
         return "\n".join(minimal)
 
+    async def _send_admin_card_with_retry(
+        self, bot: Bot, candidate_id: int, *, kind: str, **kwargs,
+    ) -> None:
+        """Bounded retries of sendMessage only when non-delivery is established."""
+        for attempt in range(1, _ADMIN_CARD_MAX_ATTEMPTS + 1):
+            try:
+                await bot.send_message(**kwargs)
+            except TelegramError as exc:
+                delay = None
+                if isinstance(exc, RetryAfter):
+                    # PTB 22 supports both int and timedelta retry_after values.
+                    retry_after = exc.retry_after
+                    seconds = (retry_after.total_seconds()
+                               if isinstance(retry_after, timedelta) else float(retry_after))
+                    if 0 <= seconds <= _ADMIN_CARD_MAX_RETRY_AFTER_SECONDS:
+                        delay = seconds
+                    else:
+                        logger.warning(
+                            "admin_card_rate_limit candidate=%s kind=%s retry_after=%s; "
+                            "no immediate retry or fallback",
+                            candidate_id, kind, seconds,
+                        )
+                elif _admin_card_connect_failure(exc):
+                    delay = float(2 ** (attempt - 1))
+                if delay is None or attempt == _ADMIN_CARD_MAX_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "admin_card_retry candidate=%s kind=%s attempt=%s/%s "
+                    "delay_seconds=%s error=%s",
+                    candidate_id, kind, attempt + 1, _ADMIN_CARD_MAX_ATTEMPTS,
+                    delay, type(exc).__name__,
+                )
+                await asyncio.sleep(delay)
+            else:
+                logger.info("admin_card_delivered candidate=%s kind=%s attempt=%s",
+                            candidate_id, kind, attempt)
+                return
+
     async def _send_admin_card(
         self,
         bot: Bot,
@@ -1727,33 +1802,45 @@ class GatekeeperHandlers:
         if len(card) > _TELEGRAM_TEXT_LIMIT:
             raise RuntimeError("Admin card renderer exceeded Telegram text limit")
 
+        keyboard = moderation_keyboard(candidate.id) if with_buttons else None
         try:
-            await bot.send_message(
+            await self._send_admin_card_with_retry(
+                bot, candidate.id, kind="full",
                 chat_id=self.settings.admin_chat_id,
                 text=card,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
-                reply_markup=moderation_keyboard(candidate.id) if with_buttons else None,
+                reply_markup=keyboard,
             )
-        except TelegramError:
+            return
+        except TelegramError as exc:
             logger.exception("Failed to send full admin card candidate=%s", candidate.id)
-            # Last-resort plain-text card keeps moderation operable even if Telegram
-            # rejects HTML for an unforeseen edge case.
-            fallback = (
-                "Новая заявка Solidus\n"
-                f"Кандидат: {self._candidate_name(candidate)}\n"
-                f"Telegram ID: {candidate.user_id}\n"
-                f"Confidence Score: {score.confidence_score if score else 'нет'}"
-                f"{' (без неподтверждённого спам-штрафа)' if score and score.spam_penalty_withheld else ''}\n"
-                f"{'Исходный Score со штрафом: ' + str(score.preliminary_confidence_score) + chr(10) if score and score.spam_penalty_withheld else ''}"
-                "\nПодробная карточка не отправилась."
-                + (f"\nПричина: {scoring_error}" if scoring_error else "")
-            )
-            await bot.send_message(
-                chat_id=self.settings.admin_chat_id,
-                text=fallback[:_ADMIN_CARD_SAFE_LIMIT],
-                reply_markup=moderation_keyboard(candidate.id) if with_buttons else None,
-            )
+            if not (_admin_card_connect_failure(exc) or _admin_card_format_failure(exc)):
+                # Forbidden / unrelated BadRequest: a shorter card cannot help.
+                # Unknown delivery (e.g. read timeout): a second send may duplicate it.
+                # RetryAfter: do not bypass Telegram's wait with a fallback send.
+                logger.warning("admin_card_fallback_skipped candidate=%s error=%s",
+                               candidate.id, type(exc).__name__)
+                raise
+
+        # Only known non-delivery or a definite content rejection permits fallback.
+        logger.warning("admin_card_fallback candidate=%s", candidate.id)
+        fallback = (
+            "Новая заявка Solidus\n"
+            f"Кандидат: {self._candidate_name(candidate)}\n"
+            f"Telegram ID: {candidate.user_id}\n"
+            f"Confidence Score: {score.confidence_score if score else 'нет'}"
+            f"{' (без неподтверждённого спам-штрафа)' if score and score.spam_penalty_withheld else ''}\n"
+            f"{'Исходный Score со штрафом: ' + str(score.preliminary_confidence_score) + chr(10) if score and score.spam_penalty_withheld else ''}"
+            "\nПодробная карточка не отправилась."
+            + (f"\nПричина: {scoring_error}" if scoring_error else "")
+        )
+        await self._send_admin_card_with_retry(
+            bot, candidate.id, kind="fallback",
+            chat_id=self.settings.admin_chat_id,
+            text=fallback[:_ADMIN_CARD_SAFE_LIMIT],
+            reply_markup=keyboard,
+        )
 
     @staticmethod
     def _question_for_stage(stage: int) -> str:

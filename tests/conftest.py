@@ -20,6 +20,23 @@ except ModuleNotFoundError:
     class TelegramError(Exception):
         pass
 
+    class NetworkError(TelegramError):
+        pass
+
+    class BadRequest(NetworkError):
+        pass
+
+    class TimedOut(NetworkError):
+        pass
+
+    class Forbidden(TelegramError):
+        pass
+
+    class RetryAfter(TelegramError):
+        def __init__(self, retry_after):
+            self.retry_after = retry_after
+            super().__init__(f"Flood control exceeded: {retry_after}")
+
     class Bot:
         pass
 
@@ -71,6 +88,11 @@ except ModuleNotFoundError:
     constants.ChatType = ChatType
     constants.ParseMode = ParseMode
     errors.TelegramError = TelegramError
+    errors.NetworkError = NetworkError
+    errors.BadRequest = BadRequest
+    errors.TimedOut = TimedOut
+    errors.Forbidden = Forbidden
+    errors.RetryAfter = RetryAfter
     ext.ContextTypes = ContextTypes
 
     sys.modules["telegram"] = telegram
